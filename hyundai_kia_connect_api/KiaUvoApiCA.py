@@ -448,6 +448,23 @@ class KiaUvoApiCA(ApiImpl):
             pin=pin,
         )
 
+    def _login_fallback(self, token: Token) -> Token | OTPRequest:
+        """Full re-login for a deleted/expired token.
+
+        The server can answer the fresh login itself with 7403/7602 while
+        the deleted token is still being torn down; retry that case once.
+        Invalid credentials are a different subclass and propagate at once.
+        """
+        try:
+            return self.login(
+                username=token.username, password=token.password, pin=token.pin
+            )
+        except AuthenticationTokenExpiredError:
+            _LOGGER.debug(f"{DOMAIN} - Login hit a deleted-token error; retrying once")
+            return self.login(
+                username=token.username, password=token.password, pin=token.pin
+            )
+
     def refresh_access_token(self, token: Token) -> Token | OTPRequest:
         """Refresh via gtothbyrftkn (Hyundai; SPA host) or re-login (Kia/Genesis, the proven pre-#1496 path).
 
@@ -464,9 +481,7 @@ class KiaUvoApiCA(ApiImpl):
         if BRANDS[self.brand] == BRAND_KIA:
             # kiaconnect.ca rejects SPA-shaped v2/login (7404, measured); the app logs in via
             # Kia-Account OAuth, so the portal profile mints through a full re-login (pre-#1496)
-            return self.login(
-                username=token.username, password=token.password, pin=token.pin
-            )
+            return self._login_fallback(token)
         if token.refresh_token:
             url = self.API_URL + "gtothbyrftkn"
             data = {"refTokenData": token.refresh_token}
@@ -497,9 +512,7 @@ class KiaUvoApiCA(ApiImpl):
                     f"{DOMAIN} - Refresh request failed; falling back to login"
                 )
 
-        return self.login(
-            username=token.username, password=token.password, pin=token.pin
-        )
+        return self._login_fallback(token)
 
     def send_otp(self, otp_request: OTPRequest, notify_type: OTP_NOTIFY_TYPE) -> None:
         """Sends OTP to the user via selected destination"""

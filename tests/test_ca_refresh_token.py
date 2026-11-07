@@ -209,3 +209,79 @@ def test_refresh_malformed_payloads_fall_back(payload):
     refreshed = api.refresh_access_token(_make_token())
     assert api._sessions.post.call_count == 2
     assert refreshed.access_token == "A"
+
+
+_DELETED = {
+    "responseHeader": {"responseCode": 1},
+    "error": {"errorCode": "7602", "errorDesc": "Access token is deleted"},
+}
+_LOGIN_OK = {
+    "responseHeader": {"responseCode": 0},
+    "result": {
+        "token": {"expireIn": 86400, "accessToken": "ATL", "refreshToken": "RTL"}
+    },
+}
+
+
+def test_refresh_login_fallback_retries_token_deleted_once():
+    """A 7602 racing the fallback login is retried once, not propagated."""
+    api = _make_api()
+    api._sessions.post.side_effect = [
+        _FakeResponse(
+            {
+                "responseHeader": {"responseCode": 1},
+                "error": {"errorCode": "7470", "errorDesc": "refresh rejected"},
+            }
+        ),
+        _FakeResponse(_DELETED),
+        _FakeResponse(_LOGIN_OK),
+    ]
+    refreshed = api.refresh_access_token(_make_token())
+    posts = _capture_posts(api)
+    assert [p["url"].rsplit("/", 1)[-1] for p in posts] == [
+        "gtothbyrftkn",
+        "login",
+        "login",
+    ]
+    assert isinstance(refreshed, Token)
+    assert refreshed.access_token == "ATL"
+
+
+def test_refresh_login_fallback_invalid_credentials_not_retried():
+    """Bad credentials from the fallback login still raise at once."""
+    from hyundai_kia_connect_api.exceptions import (
+        AuthenticationInvalidCredentialsError,
+    )
+
+    api = _make_api()
+    api._sessions.post.side_effect = [
+        _FakeResponse(
+            {
+                "responseHeader": {"responseCode": 1},
+                "error": {"errorCode": "7470", "errorDesc": "refresh rejected"},
+            }
+        ),
+        _FakeResponse(
+            {
+                "responseHeader": {"responseCode": 1},
+                "error": {"errorCode": "7404", "errorDesc": "Wrong credential"},
+            }
+        ),
+    ]
+    with pytest.raises(AuthenticationInvalidCredentialsError):
+        api.refresh_access_token(_make_token())
+    assert api._sessions.post.call_count == 2
+
+
+def test_kia_refresh_login_retries_token_deleted_once():
+    """Kia CA refresh is a direct re-login; the same 7602 retry applies."""
+    api = KiaUvoApiCA(region=2, brand=1, language="en")
+    api._sessions = MagicMock()
+    api._sessions.post.side_effect = [
+        _FakeResponse(_DELETED),
+        _FakeResponse(_LOGIN_OK),
+    ]
+    refreshed = api.refresh_access_token(_make_token())
+    assert isinstance(refreshed, Token)
+    assert refreshed.access_token == "ATL"
+    assert api._sessions.post.call_count == 2
