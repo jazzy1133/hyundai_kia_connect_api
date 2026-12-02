@@ -31,6 +31,7 @@ from .ApiImpl import (
     ClimateRequestOptions,
     ScheduleChargingClimateRequestOptions,
     WindowRequestOptions,
+    _fill_schedule_options_from_vehicle,
 )
 from .cci_auth import CciAuthMixin
 
@@ -71,6 +72,9 @@ from .exceptions import (
     ConsentRequiredError,
     DuplicateRequestError,
     InvalidAPIResponseError,
+    NoDataFound,
+    RateLimitingError,
+    RequestTimeoutError,
     ServiceTemporaryUnavailable,
     UnsupportedControlError,
 )
@@ -94,7 +98,9 @@ from .utils import (
     normalize_battery_soc,
     normalize_battery_soh,
     parse_datetime,
+    parse_distance_unit,
     pressure_or_none,
+    refine_dte_distance,
 )
 from .Vehicle import Vehicle
 
@@ -297,6 +303,19 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         "4004": (DuplicateRequestError, "GSPA duplicate"),
         "403": (AuthenticationError, "GSPA auth/stamp"),
         "404": (UnsupportedControlError, "GSPA not supported"),
+        "401-001": (
+            AuthenticationTokenExpiredError,
+            "GSPA access token invalid",
+        ),
+        "408-000": (RequestTimeoutError, "GSPA request timeout"),
+        "429-003": (RateLimitingError, "GSPA hourly request limit"),
+        "429-004": (RateLimitingError, "GSPA daily request limit"),
+        "409-000": (
+            DuplicateRequestError,
+            "GSPA OTA update duplicate request",
+        ),
+        "404-003": (NoDataFound, "GSPA no data found"),
+        "404-004": (NoDataFound, "GSPA data not found"),
     }
 
     # Endpoints authenticated with standard GSPA headers (bearer) instead of
@@ -971,9 +990,16 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         Classification (HTTP status / resCode / rc -> typed exception):
           401                       -> AuthenticationError
           "400-004"/"4004"          -> DuplicateRequestError (queued duplicate)
+          "401-001"                 -> AuthenticationTokenExpiredError
           resCode "403-*"           -> AuthenticationError (stamp/auth failure)
           "no update info" in msg   -> APIError (no pending OTA — business state)
+          "404-003"/"404-004"       -> NoDataFound
           resCode "404-*"           -> UnsupportedControlError
+          "408-000"                 -> RequestTimeoutError
+          "409-000"                 -> DuplicateRequestError
+          "429-003"/"429-004"       -> RateLimitingError (hard quota windows:
+                                      the transient 429 bursts stay
+                                      vehicle-scoped APIError)
           5xx HTTP / resCode "5-*"  -> ServiceTemporaryUnavailable
           else                      -> APIError with the raw server message
 
@@ -1491,7 +1517,7 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         """
         self._validate_ccs_token(token)
         try:
-            return self._gspa_get(
+            payload = self._gspa_get(
                 token, vehicle, "status/vehicles/{carId}/stored-status"
             )
         except AuthenticationError:
@@ -1499,6 +1525,8 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         except Exception:
             _LOGGER.debug(f"{DOMAIN} - GSPA stored-status failed")
             return None
+        _LOGGER.debug(f"{DOMAIN} - GSPA stored-status response: {payload}")
+        return payload
 
     def _request_status_upload(self, token: Token, vehicle: Vehicle) -> None:
         """Ask the car to upload a fresh status (best effort).
@@ -1988,32 +2016,44 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
                     DOMAIN,
                     lock_raw,
                 )
-        vehicle.ev_battery_is_plugged_in = (
-            True
-            if vehicle.ev_connector_fastening_state
-            is CONNECTOR_FASTENING_STATE.CONNECTED
-            else None
-        )
+        if vehicle.ev_connector_fastening_state is CONNECTOR_FASTENING_STATE.CONNECTED:
+            vehicle.ev_battery_is_plugged_in = True
+        elif (
+            vehicle.ev_connector_fastening_state
+            is CONNECTOR_FASTENING_STATE.DISCONNECTED
+            and vehicle.ev_connector_lock_state is CHARGING_CONNECTOR_LOCK_STATE.IDLE
+        ):
+            # Fastening 0 means the cable is out only when the connector
+            # lock reports idle; locked-idle plugs read 0 too (#2099).
+            vehicle.ev_battery_is_plugged_in = False
+        else:
+            vehicle.ev_battery_is_plugged_in = None
         charging_door_state = get_child_value(state, "Green.ChargingDoor.State")
         if charging_door_state in [0, 2]:
             vehicle.ev_charge_port_door_is_open = False
         elif charging_door_state == 1:
             vehicle.ev_charge_port_door_is_open = True
 
-        dte_total = get_child_value(state, "Drivetrain.FuelSystem.DTE.Total")
-        if dte_total is not None:
-            vehicle.total_driving_range = (
-                float(dte_total),
-                DISTANCE_UNITS[
-                    get_child_value(state, "Drivetrain.FuelSystem.DTE.Unit")
-                ],
-            )
-        fuel_dte = get_child_value(state, "Drivetrain.FuelSystem.DTE.Fuel")
-        if fuel_dte is not None:
-            vehicle.fuel_driving_range = (
-                float(fuel_dte),
-                vehicle.total_driving_range_unit,
-            )
+        dte_unit = parse_distance_unit(
+            get_child_value(state, "Drivetrain.FuelSystem.DTE.Unit")
+        )
+        dte_total = refine_dte_distance(
+            get_child_value(state, "Drivetrain.FuelSystem.DTE.Total")
+        )
+        vehicle.total_driving_range = (
+            (dte_total, dte_unit)
+            if dte_total is not None and dte_unit is not None
+            else (None, None)
+        )
+        fuel_dte = refine_dte_distance(
+            get_child_value(state, "Drivetrain.FuelSystem.DTE.Fuel")
+        )
+        # an invalid or missing fuel reading clears the stale value too
+        vehicle.fuel_driving_range = (
+            (fuel_dte, dte_unit)
+            if fuel_dte is not None and dte_unit is not None
+            else (None, None)
+        )
         if vehicle.engine_type == ENGINE_TYPES.EV:
             vehicle.ev_driving_range = (
                 vehicle.total_driving_range,
@@ -2100,12 +2140,22 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
             get_child_value(state, "Green.Electric.SmartGrid.VehicleToLoad.Mode")
         )
         vehicle.ev_target_range_charge_AC = (
-            get_child_value(state, "Green.ChargingInformation.DTE.TargetSoC.Standard"),
-            DISTANCE_UNITS[get_child_value(state, "Drivetrain.FuelSystem.DTE.Unit")],
+            (
+                get_child_value(
+                    state, "Green.ChargingInformation.DTE.TargetSoC.Standard"
+                ),
+                dte_unit,
+            )
+            if dte_unit is not None
+            else (None, None)
         )
         vehicle.ev_target_range_charge_DC = (
-            get_child_value(state, "Green.ChargingInformation.DTE.TargetSoC.Quick"),
-            DISTANCE_UNITS[get_child_value(state, "Drivetrain.FuelSystem.DTE.Unit")],
+            (
+                get_child_value(state, "Green.ChargingInformation.DTE.TargetSoC.Quick"),
+                dte_unit,
+            )
+            if dte_unit is not None
+            else (None, None)
         )
         departure1_enable = get_child_value(
             state, "Green.Reservation.Departure.Schedule1.Enable"
@@ -2308,9 +2358,9 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         # Off-peak charging window — flat CCS2-schema OffPeakTime block
         # (live EV6/PV5 GSPA stored-status + Sportage PHEV CCS2 dump; the
         # nested "OffPeakPower.*" variants appear in no captured payload).
-        # Mode 0 = off, 2 = target-priority, 3 = time-priority (kia_uvo
-        # #1304/#1269 lineage). When the block is absent all fields stay
-        # None — do NOT synthesise dt.time(0,0) (phantom midnight window).
+        # Mode enum as on the ApiImplType1 OffPeakTime branch (same wire
+        # schema): 1 = undefined maps like 0. Absent block stays None —
+        # no synthesised dt.time(0,0) (phantom midnight window).
         # ccs2_reservation_time_or_none handles the 31:70 sentinel silently.
         off_peak = get_child_value(state, "Green.Reservation.OffPeakTime")
         if off_peak:
@@ -2327,7 +2377,7 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
                 vehicle.ev_off_peak_end_time = None
 
             mode = off_peak.get("Mode")
-            if mode == 0:
+            if mode in (0, 1):
                 vehicle.ev_schedule_charge_enabled = False
                 vehicle.ev_off_peak_charge_only_enabled = None
             elif mode == 2:
@@ -2499,7 +2549,14 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         if total_regen is not None:
             vehicle.total_power_regenerated = float(total_regen)
 
-        if vehicle._ev_estimated_current_charge_duration is not None:
+        # Charging.State 0 or a disconnected connector block a stale
+        # RemainTime (kia_uvo #2094).
+        if get_child_value(state, "Green.ChargingInformation.Charging.State") == 0 or (
+            get_child_value(state, "Green.ChargingInformation.ConnectorFastening.State")
+            == 0
+        ):
+            vehicle.ev_battery_is_charging = False
+        elif vehicle._ev_estimated_current_charge_duration is not None:
             if vehicle._ev_estimated_current_charge_duration == 0:
                 vehicle.ev_battery_is_charging = False
             elif vehicle._ev_estimated_current_charge_duration > 0:
@@ -3221,53 +3278,42 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
         vehicle: Vehicle,
         options: ScheduleChargingClimateRequestOptions,
     ) -> str:
-        body = self._build_reservation_body(options)
+        body = self._build_reservation_body(vehicle, options)
         return self._gspa_control_command(
             token, vehicle, "reservation-charge-hvac", body
         )
 
     def _build_reservation_body(
         self,
+        vehicle: Vehicle,
         options: ScheduleChargingClimateRequestOptions,
     ) -> dict[str, Any]:
-        """Build the reservation-charge-hvac body from options."""
+        """Build the reservation-charge-hvac body from options.
 
-        def set_default_departure_options(
-            departure_options: ScheduleChargingClimateRequestOptions.DepartureOptions,
-        ) -> None:
-            if departure_options.enabled is None:
-                departure_options.enabled = False
-            if departure_options.days is None:
-                departure_options.days = [0]
-            if departure_options.time is None:
-                departure_options.time = dt.time()
-
-        if options.first_departure is None:
-            options.first_departure = (
-                ScheduleChargingClimateRequestOptions.DepartureOptions()
-            )
-        if options.second_departure is None:
-            options.second_departure = (
-                ScheduleChargingClimateRequestOptions.DepartureOptions()
-            )
-
-        set_default_departure_options(options.first_departure)
-        set_default_departure_options(options.second_departure)
-        departures = [options.first_departure, options.second_departure]
-        departure_times = [d.time or dt.time() for d in departures]
-
-        if options.off_peak_start_time is None:
-            options.off_peak_start_time = dt.time()
-        if options.off_peak_end_time is None:
-            options.off_peak_end_time = options.off_peak_start_time
-        if options.off_peak_charge_only_enabled is None:
-            options.off_peak_charge_only_enabled = False
+        The app always writes the complete schedule from its read state, so
+        None option fields are filled from the vehicle (leave-unchanged
+        contract, Hyundai-Kia-Connect/kia_uvo#1764 partial updates).
+        """
+        _fill_schedule_options_from_vehicle(
+            options, vehicle, scopes=("charge", "climate")
+        )
+        first_departure = options.first_departure
+        second_departure = options.second_departure
+        off_peak_start = options.off_peak_start_time
+        off_peak_end = options.off_peak_end_time
+        assert first_departure is not None
+        assert second_departure is not None
+        assert off_peak_start is not None
+        assert off_peak_end is not None
         if options.temperature is None:
             options.temperature = 21.0
         if options.temperature_unit is None:
             options.temperature_unit = 0
         if options.defrost is None:
             options.defrost = False
+
+        departures = [first_departure, second_departure]
+        departure_times = [d.time or dt.time() for d in departures]
 
         temperature: float = options.temperature
         if options.temperature_unit == 0:
@@ -3306,16 +3352,12 @@ class GspaApiEU(CciAuthMixin, ApiImpl):
             "offPeakPowerInfo": {
                 "offPeakPowerTime1": {
                     "endtime": {
-                        "timeSection": (
-                            1 if options.off_peak_end_time >= dt.time(12, 0) else 0
-                        ),
-                        "time": options.off_peak_end_time.strftime("%I%M"),
+                        "timeSection": (1 if off_peak_end >= dt.time(12, 0) else 0),
+                        "time": off_peak_end.strftime("%I%M"),
                     },
                     "starttime": {
-                        "timeSection": (
-                            1 if options.off_peak_start_time >= dt.time(12, 0) else 0
-                        ),
-                        "time": options.off_peak_start_time.strftime("%I%M"),
+                        "timeSection": (1 if off_peak_start >= dt.time(12, 0) else 0),
+                        "time": off_peak_start.strftime("%I%M"),
                     },
                 },
                 "offPeakPowerFlag": 2 if options.off_peak_charge_only_enabled else 1,

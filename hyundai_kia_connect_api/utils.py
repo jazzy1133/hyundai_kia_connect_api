@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from enum import IntEnum
 from typing import Any
 
+from .const import DISTANCE_UNITS
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -46,10 +48,11 @@ def get_child_value(data: Any, key: str) -> Any:
 def window_is_open(
     state: dict[str, Any], open_key: str, open_level_key: str
 ) -> bool | None:
-    """Whether a CCS2 window is open (fully open or vented).
+    """Whether a window is open (fully open or vented).
 
     CCS2 status exposes ``Open`` (fully-open flag) and ``OpenLevel`` (vent
-    level). A vented window reports ``Open=0`` with ``OpenLevel>0``; that must
+    level); Hyundai USA exposes ``frontLeft`` and ``flOpenLevel`` the same way.
+    A vented window reports ``Open=0`` with ``OpenLevel>0``; that must
     be treated as open, not closed (see issue #1215). Returns ``None`` when
     both fields are absent so callers can distinguish "unknown" from "closed".
     """
@@ -186,6 +189,47 @@ def normalize_battery_soc(
         )
         return None
     return int(value)
+
+
+def parse_distance_unit(raw: Any) -> str | None:
+    """Map a wire distance-unit code to a length unit, or None (#1606).
+
+    The vendor apps default an unmapped unit code to km; here an unmapped
+    code instead means the distance cannot be interpreted, so ranges are
+    reported unknown. None and 0 are known "unspecified" codes (silent)."""
+    unit = DISTANCE_UNITS.get(raw)
+    if unit is None and raw not in DISTANCE_UNITS:
+        _LOGGER.warning(
+            "Unknown distance unit %r; reporting affected ranges as unknown",
+            raw,
+        )
+    return unit
+
+
+def distance_with_unit(value: Any, raw_unit: Any) -> tuple[Any, str | None]:
+    """Pair a distance with its unit; an unmapped unit code makes both unknown."""
+    unit = parse_distance_unit(raw_unit)
+    if unit is None and raw_unit not in DISTANCE_UNITS:
+        return None, None
+    return value, unit
+
+
+def refine_dte_distance(value: Any, *, ev: bool = False) -> float | None:
+    """Drop 12-bit DTE sentinels and out-of-domain values.
+
+    Vendor apps treat 4095 (total/ICE) and 1023 (EV-only) as invalid
+    readings from the car's 12-bit DTE field and display 0 or "--";
+    here a sentinel becomes unknown: a fake 0 km range is worse for
+    automations than a missing one (#1606)."""
+    dte = float_or_none(value)
+    if dte is None:
+        return None
+    if dte == 4095 or (ev and dte == 1023):
+        _LOGGER.warning("DTE sentinel value %s treated as unknown", dte)
+        return None
+    if dte < 0 or dte > 4094:
+        return None
+    return dte
 
 
 def normalize_battery_soh(value: Any) -> Any:

@@ -9,7 +9,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hyundai_kia_connect_api.const import DISTANCE_UNITS, ENGINE_TYPES
+from hyundai_kia_connect_api.const import (
+    CCI_TOKEN_REFRESH_MARGIN_SECONDS,
+    DISTANCE_UNITS,
+    ENGINE_TYPES,
+)
 from hyundai_kia_connect_api.exceptions import (
     APIError,
     AuthenticationBlockedError,
@@ -302,10 +306,13 @@ def test_login_with_password_success():
     assert info["non_ccs_token"] == "nonccs"
     assert info["id_token"] == "id-tok"
     # expiresTime is a TTL in seconds (86400 = 24h), so valid_until is ~24h
-    # from now — not an epoch in 1970.
+    # from now — not an epoch in 1970 — pulled in by the #1446 refresh
+    # margin.
     now = dt.datetime.now(dt.UTC)
     assert info["valid_until"] > now
-    assert (info["valid_until"] - now).total_seconds() == pytest.approx(86400, abs=5)
+    assert (info["valid_until"] - now).total_seconds() == pytest.approx(
+        86400 - CCI_TOKEN_REFRESH_MARGIN_SECONDS, abs=5
+    )
 
 
 def test_hyundai_constants_set_correctly():
@@ -1106,3 +1113,27 @@ def test_refresh_cci_token_carries_mqtt_client_id():
         result = api.refresh_access_token(token)
 
     assert result.mqtt_client_id == "reg-client-id"
+
+
+# ── _update_vehicle_driving_history() (30-day stats) ──────────
+
+
+def test_driving_history_malformed_day_is_skipped():
+    """A day entry without drivingDate raises KeyError and is skipped,
+    not propagated: one bad row must not nuke the whole 30-day list."""
+    api = HyundaiCciApiEU(9, 2, "en")
+    vehicle = Vehicle(id="test-id")
+    state = {
+        "drivingInfo": [
+            {"drivingPeriod": 0, "totalPwrCsp": 100.0, "calculativeOdo": 400.0},
+        ],
+        "drivingInfoDetail": [
+            {"drivingDate": "20261108", "totalPwrCsp": 10.0, "calculativeOdo": 40.0},
+            {"totalPwrCsp": 20.0},
+        ],
+    }
+
+    api._update_vehicle_driving_history(vehicle, state)
+
+    assert len(vehicle.daily_stats) == 1
+    assert vehicle.daily_stats[0].date.day == 8

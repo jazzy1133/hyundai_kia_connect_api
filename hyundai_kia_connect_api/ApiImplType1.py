@@ -28,6 +28,8 @@ from .ApiImpl import (
     _vehicle_temperature_unit,
 )
 from .const import (
+    BRAND_HYUNDAI,
+    BRANDS,
     CHARGING_CONNECTOR_LOCK_STATE,
     CONNECTOR_FASTENING_STATE,
     DISTANCE_UNITS,
@@ -60,13 +62,17 @@ from .utils import (
     bool_or_none,
     ccs2_reservation_time_or_none,
     flag_or_none,
+    float_or_none,
     get_child_value,
     get_hex_temp_into_index,
     get_index_into_hex_temp,
+    int_or_none,
     normalize_battery_soc,
     normalize_battery_soh,
     parse_datetime,
+    parse_distance_unit,
     pressure_or_none,
+    refine_dte_distance,
     window_is_open,
 )
 from .Vehicle import (
@@ -292,6 +298,10 @@ class ApiImplType1(ApiImpl):
         if get_child_value(state, "status.time"):
             vehicle.last_updated_at = parse_datetime(
                 get_child_value(state, "status.time"), self.data_timezone
+            )
+        elif get_child_value(state, "vehicleLocation.time"):
+            vehicle.last_updated_at = parse_datetime(
+                get_child_value(state, "vehicleLocation.time"), self.data_timezone
             )
         else:
             vehicle.last_updated_at = dt.datetime.now(self.data_timezone)
@@ -669,6 +679,16 @@ class ApiImplType1(ApiImpl):
             vehicle.last_updated_at = (
                 date.astimezone(self.data_timezone) if date else None
             )
+        elif get_child_value(state, "Location.TimeStamp.Year"):
+            vehicle.last_updated_at = dt.datetime(
+                year=int(get_child_value(state, "Location.TimeStamp.Year")),
+                month=int(get_child_value(state, "Location.TimeStamp.Mon")),
+                day=int(get_child_value(state, "Location.TimeStamp.Day")),
+                hour=int(get_child_value(state, "Location.TimeStamp.Hour")),
+                minute=int(get_child_value(state, "Location.TimeStamp.Min")),
+                second=int(get_child_value(state, "Location.TimeStamp.Sec")),
+                tzinfo=self.data_timezone,
+            )
         else:
             vehicle.last_updated_at = dt.datetime.now(self.data_timezone)
 
@@ -718,6 +738,12 @@ class ApiImplType1(ApiImpl):
             vehicle.steering_wheel_heater_is_on = False
         elif steer_wheel_heat == 1:
             vehicle.steering_wheel_heater_is_on = True
+        vehicle.steering_wheel_heat_step = int_or_none(
+            get_child_value(state, "Cabin.SteeringWheel.Heat.RemoteControl.Step")
+        )
+        vehicle.windshield_front_heater_is_on = bool_or_none(
+            get_child_value(state, "Body.Windshield.Front.Heat.State")
+        )
 
         defrost_rear_is_on = get_child_value(state, "Body.Windshield.Rear.Defog.State")
         if defrost_rear_is_on in [0, 2]:
@@ -775,6 +801,9 @@ class ApiImplType1(ApiImpl):
         )
         vehicle.turn_signal_right_rear = get_child_value(
             state, "Body.Lights.Rear.Right.TurnSignal.Warning"
+        )
+        vehicle.hazard_lights_on = bool_or_none(
+            get_child_value(state, "Body.Lights.Hazard.Alert")
         )
 
         vehicle.front_left_door_is_open = get_child_value(
@@ -923,6 +952,15 @@ class ApiImplType1(ApiImpl):
                 state, "Drivetrain.InternalCombustionEngine.OilLevelWarning"
             )
         )
+        vehicle.transmission_condition = get_child_value(
+            state, "Drivetrain.Transmission.ParkingPosition"
+        )
+        vehicle.gear_position = int_or_none(
+            get_child_value(state, "Drivetrain.Transmission.GearPosition")
+        )
+        vehicle.auto_cut_battery_prewarning_on = bool_or_none(
+            get_child_value(state, "Electronics.AutoCut.BatteryPreWarning")
+        )
         # 12V auxiliary battery fault warning. None when unreported.
         vehicle.battery_auxiliary_fail_warning_is_on = bool_or_none(
             get_child_value(state, "Electronics.Battery.Auxiliary.FailWarning")
@@ -1049,31 +1087,49 @@ class ApiImplType1(ApiImpl):
                     DOMAIN,
                     lock_raw,
                 )
-        vehicle.ev_battery_is_plugged_in = (
-            True
-            if vehicle.ev_connector_fastening_state
-            is CONNECTOR_FASTENING_STATE.CONNECTED
-            else None
-        )
+        if vehicle.ev_connector_fastening_state is CONNECTOR_FASTENING_STATE.CONNECTED:
+            vehicle.ev_battery_is_plugged_in = True
+        elif (
+            vehicle.ev_connector_fastening_state
+            is CONNECTOR_FASTENING_STATE.DISCONNECTED
+            and vehicle.ev_connector_lock_state is CHARGING_CONNECTOR_LOCK_STATE.IDLE
+        ):
+            # Fastening 0 means the cable is out only when the connector
+            # lock reports idle; locked-idle plugs read 0 too (#2099).
+            vehicle.ev_battery_is_plugged_in = False
+        elif (
+            vehicle.ev_connector_fastening_state
+            is CONNECTOR_FASTENING_STATE.DISCONNECTED
+            and lock_raw is None
+            and get_child_value(state, "Green.ChargingInformation.Charging.State")
+            in (0, None)
+            and BRANDS.get(getattr(self, "brand", 0)) == BRAND_HYUNDAI
+        ):
+            # Hyundai EU legacy CCS2 omits Green.ChargingConnector; on this
+            # platform Fastening 0 tracks the cable (Tucson PHEV, #1613).
+            # Charging.State is absent on the IONIQ 5 profile too
+            # (Hyundai-Kia-Connect/kia_uvo#2143). Kia reads 0 for a plugged
+            # idle connector (Hyundai-Kia-Connect/kia_uvo#1495), so the
+            # Hyundai brand gate stays.
+            vehicle.ev_battery_is_plugged_in = False
+        else:
+            vehicle.ev_battery_is_plugged_in = None
         charging_door_state = get_child_value(state, "Green.ChargingDoor.State")
         if charging_door_state in [0, 2]:
             vehicle.ev_charge_port_door_is_open = False
         elif charging_door_state == 1:
             vehicle.ev_charge_port_door_is_open = True
 
+        dte_unit = parse_distance_unit(
+            get_child_value(state, "Drivetrain.FuelSystem.DTE.Unit")
+        )
+        dte_total = refine_dte_distance(
+            get_child_value(state, "Drivetrain.FuelSystem.DTE.Total")
+        )
         vehicle.total_driving_range = (
-            float(
-                get_child_value(
-                    state,
-                    "Drivetrain.FuelSystem.DTE.Total",
-                )
-            ),
-            DISTANCE_UNITS[
-                get_child_value(
-                    state,
-                    "Drivetrain.FuelSystem.DTE.Unit",
-                )
-            ],
+            (dte_total, dte_unit)
+            if dte_total is not None and dte_unit is not None
+            else (None, None)
         )
 
         if vehicle.engine_type == ENGINE_TYPES.EV:
@@ -1086,12 +1142,32 @@ class ApiImplType1(ApiImpl):
             # PHEV reports the electric-only range separately in DTE.EV
             # (DTE.Total includes the ICE range). HEV/ICE have no plug and no
             # EV-only range, so ev_driving_range stays None for them.
-            ev_range = get_child_value(state, "Drivetrain.FuelSystem.DTE.EV")
-            if ev_range is not None:
-                vehicle.ev_driving_range = (
-                    float(ev_range),
-                    vehicle.total_driving_range_unit,
+            # An invalid total invalidates the whole DTE family for this
+            # poll, so the EV/ICE slots are gated on it too.
+            ev_range = refine_dte_distance(
+                get_child_value(state, "Drivetrain.FuelSystem.DTE.EV"), ev=True
+            )
+            vehicle.ev_driving_range = (
+                (ev_range, vehicle.total_driving_range_unit)
+                if (
+                    ev_range is not None
+                    and dte_unit is not None
+                    and vehicle.total_driving_range is not None
                 )
+                else (None, None)
+            )
+            fuel_range = refine_dte_distance(
+                get_child_value(state, "Drivetrain.FuelSystem.DTE.ICE")
+            )
+            vehicle.fuel_driving_range = (
+                (fuel_range, vehicle.total_driving_range_unit)
+                if (
+                    fuel_range is not None
+                    and dte_unit is not None
+                    and vehicle.total_driving_range is not None
+                )
+                else (None, None)
+            )
 
         vehicle.washer_fluid_warning_is_on = get_child_value(
             state, "Body.Windshield.Front.WasherFluid.LevelLow"
@@ -1125,29 +1201,39 @@ class ApiImplType1(ApiImpl):
         vehicle.ev_v2l_discharge_limit = get_child_value(
             state, "Green.Electric.SmartGrid.VehicleToLoad.DischargeLimitation.SoC"
         )
-        vehicle.ev_target_range_charge_AC = (
+        vehicle.ev_v2l_discharge_remain_time = int_or_none(
             get_child_value(
                 state,
-                "Green.ChargingInformation.DTE.TargetSoC.Standard",
-            ),
-            DISTANCE_UNITS[
+                "Green.Electric.SmartGrid.VehicleToLoad.DischargeLimitation.RemainTime",
+            )
+        )
+        vehicle.ev_v2l_discharge_dte = int_or_none(
+            get_child_value(
+                state,
+                "Green.Electric.SmartGrid.VehicleToLoad.DischargeLimitation.DTE",
+            )
+        )
+        vehicle.ev_target_range_charge_AC = (
+            (
                 get_child_value(
                     state,
-                    "Drivetrain.FuelSystem.DTE.Unit",
-                )
-            ],
+                    "Green.ChargingInformation.DTE.TargetSoC.Standard",
+                ),
+                dte_unit,
+            )
+            if dte_unit is not None
+            else (None, None)
         )
         vehicle.ev_target_range_charge_DC = (
-            get_child_value(
-                state,
-                "Green.ChargingInformation.DTE.TargetSoC.Quick",
-            ),
-            DISTANCE_UNITS[
+            (
                 get_child_value(
                     state,
-                    "Drivetrain.FuelSystem.DTE.Unit",
-                )
-            ],
+                    "Green.ChargingInformation.DTE.TargetSoC.Quick",
+                ),
+                dte_unit,
+            )
+            if dte_unit is not None
+            else (None, None)
         )
         vehicle.ev_first_departure_enabled = bool(
             get_child_value(state, "Green.Reservation.Departure.Schedule1.Enable")
@@ -1169,9 +1255,12 @@ class ApiImplType1(ApiImpl):
         )
 
         # Green.Reservation.OffPeakTime — off-peak charging window + priority mode.
-        # Mode 0 = off, 2 = target-priority (off-peak tariffs prioritized),
-        # 3 = time-priority (charge only during off-peak). 1 is reserved/unused.
-        # When the block is absent (HEV / unconfigured EV) all fields stay None —
+        # Wire enum: 0 = manual charge, 1 = undefined, 2 = target-priority
+        # (off-peak tariffs prioritized), 3 = time-priority (charge only
+        # during off-peak). Ecosystem clients treat every mode other than
+        # 2/3 as scheduling off, so 1 maps like 0 (kia_uvo #2089: legacy
+        # EU and BR CCS2 payloads ship 1). When the block is absent (HEV /
+        # unconfigured EV) all fields stay None —
         # do NOT synthesise dt.time(0,0), which would create phantom time
         # entities downstream and collide with a legitimate midnight window.
         # The 31:70 "unconfigured" sentinel (#1269) is handled silently by
@@ -1191,7 +1280,7 @@ class ApiImplType1(ApiImpl):
                 vehicle.ev_off_peak_end_time = None
 
             mode = off_peak.get("Mode")
-            if mode == 0:
+            if mode in (0, 1):
                 vehicle.ev_schedule_charge_enabled = False
                 vehicle.ev_off_peak_charge_only_enabled = None
             elif mode == 2:
@@ -1315,13 +1404,38 @@ class ApiImplType1(ApiImpl):
         vehicle.fuel_level_is_low = get_child_value(
             state, "Drivetrain.FuelSystem.LowFuelWarning"
         )
+        # Unit enum differs per powertrain, so values and unit stay raw.
+        fuel_economy = get_child_value(
+            state, "Drivetrain.FuelSystem.AverageFuelEconomy"
+        )
+        if isinstance(fuel_economy, dict):
+            vehicle.average_fuel_economy_accumulated = float_or_none(
+                fuel_economy.get("Accumulated")
+            )
+            vehicle.average_fuel_economy_drive = float_or_none(
+                fuel_economy.get("Drive")
+            )
+            vehicle.average_fuel_economy_after_refuel = float_or_none(
+                fuel_economy.get("AfterRefuel")
+            )
+            vehicle.average_fuel_economy_unit = int_or_none(fuel_economy.get("Unit"))
         vehicle.air_control_is_on = get_child_value(
             state, "Cabin.HVAC.Row1.Driver.Blower.SpeedLevel"
+        )
+        vehicle.air_cleaning_is_on = bool_or_none(
+            get_child_value(state, "Cabin.HVAC.Vent.AirCleaning.Indicator")
         )
         vehicle.smart_key_battery_warning_is_on = bool(
             get_child_value(state, "Electronics.FOB.LowBattery")
         )
-        if vehicle._ev_estimated_current_charge_duration is not None:
+        # Charging.State 0 or a disconnected connector block a stale
+        # RemainTime (kia_uvo #2094).
+        if get_child_value(state, "Green.ChargingInformation.Charging.State") == 0 or (
+            get_child_value(state, "Green.ChargingInformation.ConnectorFastening.State")
+            == 0
+        ):
+            vehicle.ev_battery_is_charging = False
+        elif vehicle._ev_estimated_current_charge_duration is not None:
             if vehicle._ev_estimated_current_charge_duration == 0:
                 vehicle.ev_battery_is_charging = False
             elif vehicle._ev_estimated_current_charge_duration > 0:
@@ -1839,7 +1953,7 @@ class ApiImplType1(ApiImpl):
                 self.temperature_range.index(options.set_temp)
             )
 
-            payload = {
+            payload: dict[str, Any] = {
                 "action": "start",
                 "hvacType": 0,
                 "options": {
@@ -1850,6 +1964,25 @@ class ApiImplType1(ApiImpl):
                 "tempCode": hex_set_temp,
                 "unit": "C",
             }
+            # The legacy options block also carries the per-seat and wheel
+            # levels (*SeatOptCmd / wheelHeating) when passed; the app sends
+            # them beside heating1 on the same endpoint. kia_uvo #1570.
+            options_map: dict[str, Any] = payload["options"]
+            if options.steering_wheel is not None:
+                options_map["wheelHeating"] = options.steering_wheel
+            if options.side_rear_mirror_heating is not None:
+                options_map["sideRearMirrorHeating"] = options.side_rear_mirror_heating
+            seat_cmds = {}
+            for seat, level in (
+                ("drvSeatOptCmd", options.front_left_seat),
+                ("astSeatOptCmd", options.front_right_seat),
+                ("rlSeatOptCmd", options.rear_left_seat),
+                ("rrSeatOptCmd", options.rear_right_seat),
+            ):
+                if level is not None:
+                    seat_cmds[seat] = level
+            if seat_cmds:
+                options_map["seatHeaterVentCMD"] = seat_cmds
             _LOGGER.debug(f"{DOMAIN} - Start Climate Action Request: {payload}")
             response = self.session.post(
                 url,

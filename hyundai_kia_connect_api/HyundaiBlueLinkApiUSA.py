@@ -18,8 +18,11 @@ from urllib3.util.ssl_ import create_urllib3_context
 
 from hyundai_kia_connect_api.exceptions import (
     APIError,
+    AuthenticationBlockedError,
     AuthenticationError,
+    AuthenticationInvalidCredentialsError,
     DuplicateRequestError,
+    HyundaiKiaException,
     RequestTimeoutError,
     SafetyAcknowledgmentError,
     ServiceTemporaryUnavailable,
@@ -53,6 +56,7 @@ from .utils import (
     normalize_battery_soc,
     parse_datetime,
     pressure_or_none,
+    window_is_open,
 )
 from .Vehicle import (
     DailyDrivingStats,
@@ -89,7 +93,13 @@ def _check_response_for_errors(response: dict[str, Any]) -> None:
         function = response.get("functionName", "")
         suffix = f" [{system}/{function}]" if system or function else ""
         code = str(response["errorCode"])
-        exc = error_code_mapping.get(code, APIError)
+        exc: type[HyundaiKiaException] = error_code_mapping.get(code, APIError)
+        if system == "IDM" and function == "customerLogin":
+            message = str(response.get("errorMessage", "")).lower()
+            if "incorrect username or password" in message:
+                exc = AuthenticationInvalidCredentialsError
+            elif "locked" in message:
+                exc = AuthenticationBlockedError
         raise exc(f"API Error {code}{suffix}: {response['errorMessage']}")
 
 
@@ -129,6 +139,13 @@ def _safe_parse_json(
         return None
 
     return cast(dict[str, Any], response.json())
+
+
+def _add_trip_distance(total: float | None, distance: float | None) -> float | None:
+    """Add a trip distance to a running total; a missing distance adds nothing."""
+    if distance is None:
+        return total
+    return distance if total is None else total + distance
 
 
 def parse_svm_response(response: dict[str, Any], timezone: dt.tzinfo) -> SVMDetails:
@@ -423,6 +440,8 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                     valid_until=valid_until,
                     pin=token.pin,
                 )
+            except AuthenticationError:
+                raise
             except Exception:
                 _LOGGER.warning(
                     f"{DOMAIN} - Refresh token exchange failed, "
@@ -697,17 +716,25 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
             if get_child_value(state, "vehicleStatus.tirePressure") is not None
             else None
         )
-        vehicle.front_left_window_is_open = get_child_value(
-            state, "vehicleStatus.windowOpen.frontLeft"
+        vehicle.front_left_window_is_open = window_is_open(
+            state,
+            "vehicleStatus.windowOpen.frontLeft",
+            "vehicleStatus.windowOpen.flOpenLevel",
         )
-        vehicle.front_right_window_is_open = get_child_value(
-            state, "vehicleStatus.windowOpen.frontRight"
+        vehicle.front_right_window_is_open = window_is_open(
+            state,
+            "vehicleStatus.windowOpen.frontRight",
+            "vehicleStatus.windowOpen.frOpenLevel",
         )
-        vehicle.back_left_window_is_open = get_child_value(
-            state, "vehicleStatus.windowOpen.backLeft"
+        vehicle.back_left_window_is_open = window_is_open(
+            state,
+            "vehicleStatus.windowOpen.backLeft",
+            "vehicleStatus.windowOpen.blOpenLevel",
         )
-        vehicle.back_right_window_is_open = get_child_value(
-            state, "vehicleStatus.windowOpen.backRight"
+        vehicle.back_right_window_is_open = window_is_open(
+            state,
+            "vehicleStatus.windowOpen.backRight",
+            "vehicleStatus.windowOpen.brOpenLevel",
         )
         vehicle.is_locked = get_child_value(state, "vehicleStatus.doorLock")
         vehicle.front_left_door_is_open = get_child_value(
@@ -892,7 +919,7 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                 hhmmss=yyyymmdd_hhmmss,
                 drive_time=int(drive_time / 60),  # convert seconds to minutes
                 idle_time=int(idle_time / 60),  # convert seconds to minutes
-                distance=float(trip["distance"]),
+                distance=float_or_none(get_child_value(trip, "distance")),
                 avg_speed=get_child_value(trip["avgspeed"], "value"),
                 max_speed=int(get_child_value(trip["maxspeed"], "value")),
             )
@@ -953,7 +980,9 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                     month_trip_info_count += 1
                     summary.drive_time += trip.drive_time
                     summary.idle_time += trip.idle_time
-                    summary.distance += trip.distance
+                    summary.distance = _add_trip_distance(
+                        summary.distance, trip.distance
+                    )
                     summary.avg_speed += trip.avg_speed
                     summary.max_speed = max(trip.max_speed, summary.max_speed)
 
@@ -1027,7 +1056,9 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                     day_trip_info_count += 1
                     summary.drive_time += trip.drive_time
                     summary.idle_time += trip.idle_time
-                    summary.distance += trip.distance
+                    summary.distance = _add_trip_distance(
+                        summary.distance, trip.distance
+                    )
                     summary.avg_speed += trip.avg_speed
                     summary.max_speed = max(trip.max_speed, summary.max_speed)
 
@@ -1237,10 +1268,10 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                 VIN=entry["vin"],
                 engine_type=entry_engine_type,
                 model=entry["modelCode"],
-                registration_date=entry["enrollmentDate"],
+                registration_date=entry.get("enrollmentDate"),
                 timezone=self.data_timezone,
                 enabled=entry.get("enrollmentStatus") != "CANCELLED",
-                generation=int(entry.get("vehicleGeneration", "2")),
+                generation=entry.get("vehicleGeneration", "2"),
             )
             vehicle.supports.window_control = False
             vehicle.supports.valet_mode = False
@@ -1337,7 +1368,6 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
             url = self.API_URL + "rcs/rsc/start"
 
         headers = self._get_vehicle_headers(token, vehicle)
-        _LOGGER.debug(f"{DOMAIN} - Start engine headers: {headers}")
 
         if options.climate is None:
             options.climate = True
@@ -1366,7 +1396,7 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
                 "heating1": int(options.heating),
             }
             # Older vehicles do not support seat heater vent info or duration
-            if vehicle.generation == 3:
+            if vehicle.generation == "3":
                 data["igniOnDuration"] = options.duration
                 data["seatHeaterVentInfo"] = {
                     "drvSeatHeatState": options.front_left_seat,
@@ -1414,8 +1444,6 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
 
         headers = self._get_vehicle_headers(token, vehicle)
 
-        _LOGGER.debug(f"{DOMAIN} - Stop engine headers: {headers}")
-
         response = self.session.post(url, headers=headers)
         response_json = _safe_parse_json(response, "stop_climate")
         if response_json is not None:
@@ -1435,7 +1463,6 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
 
         url = self.API_URL + "evc/charge/start"
         headers = self._get_vehicle_headers(token, vehicle)
-        _LOGGER.debug(f"{DOMAIN} - Start charging headers: {headers}")
 
         response = self.session.post(url, headers=headers)
         response_json = _safe_parse_json(response, "start_charge")
@@ -1456,7 +1483,6 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
 
         url = self.API_URL + "evc/charge/stop"
         headers = self._get_vehicle_headers(token, vehicle)
-        _LOGGER.debug(f"{DOMAIN} - Stop charging headers: {headers}")
 
         response = self.session.post(url, headers=headers)
         response_json = _safe_parse_json(response, "stop_charge")
@@ -1478,7 +1504,6 @@ class HyundaiBlueLinkApiUSA(ApiImpl):
         _LOGGER.debug(f"{DOMAIN} - Setting charge limits..")
         url = self.API_URL + "evc/charge/targetsoc/set"
         headers = self._get_vehicle_headers(token, vehicle)
-        _LOGGER.debug(f"{DOMAIN} - Setting charge limits: {headers}")
 
         data = {
             "targetSOClist": [
