@@ -1224,6 +1224,20 @@ class KiaUvoApiCA(ApiImpl):
                 f"{DOMAIN} - Error with _update_vehicle_properties_trip_details response: {response.text}"
             )
 
+    def _status_from_response(
+        self, response: dict[str, Any], endpoint: str
+    ) -> dict[str, Any]:
+        # Canada sometimes answers responseCode 0 with no result at all
+        # (Hyundai-Kia-Connect/kia_uvo#2149): the session is dead even
+        # though the header says Success, so treat it as an expired
+        # token instead of raising KeyError: 'result'.
+        result = response.get("result")
+        if not isinstance(result, dict) or "status" not in result:
+            raise AuthenticationTokenExpiredError(
+                f"{endpoint} returned success without result.status"
+            )
+        return cast(dict[str, Any], result["status"])
+
     def _get_cached_vehicle_state(
         self, token: Token, vehicle: Vehicle
     ) -> dict[str, Any]:
@@ -1240,10 +1254,8 @@ class KiaUvoApiCA(ApiImpl):
         # Check for errors (including 7602 - access token deleted)
         self._check_response_for_errors(response)
 
-        response = response["result"]["status"]
-
         status = {}
-        status["status"] = response
+        status["status"] = self._status_from_response(response, "lstvhclsts")
 
         return status
 
@@ -1263,9 +1275,8 @@ class KiaUvoApiCA(ApiImpl):
         # Check for errors (including 7602 - access token deleted)
         self._check_response_for_errors(response)
 
-        response = response["result"]["status"]
         status = {}
-        status["status"] = response
+        status["status"] = self._status_from_response(response, "rltmvhclsts")
 
         return status
 
